@@ -13,7 +13,12 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import f1_score
+from sklearn.base import clone
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, f1_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 
@@ -27,9 +32,9 @@ class HallucinationProbe(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self._net: nn.Sequential | None = None  # built lazily in fit()
-        self._scaler = StandardScaler()
-        self._threshold: float = 0.5  # tuned by fit_hyperparameters()
+        self._net: nn.Sequential | None = None
+        self._models = []
+        self._threshold: float = 0.5
 
     # ------------------------------------------------------------------
     # STUDENT: Replace or extend the network definition below.
@@ -42,11 +47,7 @@ class HallucinationProbe(nn.Module):
         Args:
             input_dim: Feature vector dimensionality.
         """
-        self._net = nn.Sequential(
-            nn.Linear(input_dim, 256),
-            nn.ReLU(),
-            nn.Linear(256, 1),
-        )
+        self._net = nn.Sequential(nn.Linear(input_dim, 1))
 
     # ------------------------------------------------------------------
 
@@ -59,11 +60,9 @@ class HallucinationProbe(nn.Module):
         Returns:
             1-D tensor of raw (pre-sigmoid) logits.
         """
-        if self._net is None:
-            raise RuntimeError(
-                "Network has not been built yet. Call fit() before forward()."
-            )
-        return self._net(x).squeeze(-1)
+        p = self.predict_proba(x.detach().cpu().numpy())[:, 1]
+        logits = np.log(p / (1.0 - p))
+        return torch.from_numpy(logits).to(device=x.device, dtype=x.dtype)
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> "HallucinationProbe":
         """Train the probe on labelled feature vectors.
@@ -79,34 +78,15 @@ class HallucinationProbe(nn.Module):
         Returns:
             ``self`` (for method chaining).
         """
-        X_scaled = self._scaler.fit_transform(X)
+        x = np.asarray(X, dtype=np.float32)
+        y = y.astype(int)
+        self._build_network(x.shape[1])
+        self._models = self._make_models(x.shape[1])
 
-        self._build_network(X_scaled.shape[1])
+        for model in self._models:
+            model.fit(x, y)
 
-        X_t = torch.from_numpy(X_scaled).float()
-        y_t = torch.from_numpy(y.astype(np.float32))
-
-        # Weight positive examples by neg/pos ratio to handle class imbalance.
-        n_pos = int(y.sum())
-        n_neg = len(y) - n_pos
-        pos_weight = torch.tensor([n_neg / max(n_pos, 1)], dtype=torch.float32)
-        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-
-        # ------------------------------------------------------------------
-        # STUDENT: Replace or extend the training loop below.
-        # ------------------------------------------------------------------
-        optimizer = torch.optim.Adam(self.parameters(), lr=1e-3)
-
-        self.train()
-        for _ in range(200):
-            optimizer.zero_grad()
-            logits = self(X_t)
-            loss = criterion(logits, y_t)
-            loss.backward()
-            optimizer.step()
-        # ------------------------------------------------------------------
-
-        self.eval()
+        self._threshold = self._fit_cv_threshold(x, y)
         return self
 
     def fit_hyperparameters(
@@ -127,21 +107,25 @@ class HallucinationProbe(nn.Module):
         Returns:
             ``self`` (for method chaining).
         """
-        probs = self.predict_proba(X_val)[:, 1]
+        p = self.predict_proba(X_val)[:, 1]
 
         # Candidate thresholds: unique predicted probabilities plus a coarse grid.
-        candidates = np.unique(np.concatenate([probs, np.linspace(0.0, 1.0, 101)]))
+        cuts = np.unique(np.concatenate([p, np.linspace(0.0, 1.0, 101)]))
 
-        best_threshold = 0.5
-        best_f1 = -1.0
-        for t in candidates:
-            y_pred_t = (probs >= t).astype(int)
-            score = f1_score(y_val, y_pred_t, zero_division=0)
-            if score > best_f1:
-                best_f1 = score
-                best_threshold = float(t)
+        best_cut = 0.5
+        best = (-1.0, -1.0, -1.0)
+        for cut in cuts:
+            pred = (p >= cut).astype(int)
+            score = (
+                f1_score(y_val, pred, zero_division=0),
+                accuracy_score(y_val, pred),
+                float(cut),
+            )
+            if score > best:
+                best = score
+                best_cut = float(cut)
 
-        self._threshold = best_threshold
+        self._threshold = best_cut
         return self
 
     def predict(self, X: np.ndarray) -> np.ndarray:
@@ -169,10 +153,57 @@ class HallucinationProbe(nn.Module):
             estimated probability of the hallucinated class (label 1).
             Used to compute AUROC.
         """
-        X_scaled = self._scaler.transform(X)
-        X_t = torch.from_numpy(X_scaled).float()
-        with torch.no_grad():
-            logits = self(X_t)
-            prob_pos = torch.sigmoid(logits).numpy()
-        return np.stack([1.0 - prob_pos, prob_pos], axis=1)
+        x = np.asarray(X, dtype=np.float32)
+        probs = []
+        for model in self._models:
+            probs.append(model.predict_proba(x)[:, 1])
+        p = np.mean(probs, axis=0)
+        return np.stack([1.0 - p, p], axis=1)
 
+    @staticmethod
+    def _threshold_candidates(p: np.ndarray) -> np.ndarray:
+        grid = np.linspace(0.05, 0.95, 181)
+        qs = np.quantile(p, np.linspace(0.02, 0.98, 97))
+        return np.unique(np.concatenate([grid, qs, p]))
+
+    def _make_models(self, dim: int):
+        k = min(128, dim)
+
+        return [
+            make_pipeline(
+                StandardScaler(),
+                SelectKBest(f_classif, k=k),
+                LogisticRegression(
+                    C=0.01,
+                    class_weight=None,
+                    max_iter=3000,
+                    random_state=11,
+                    solver="liblinear",
+                ),
+            ),
+        ]
+
+    def _fit_cv_threshold(self, x: np.ndarray, y: np.ndarray) -> float:
+        folds = 5
+
+        cv_p = np.zeros(len(y), dtype=np.float32)
+        split = StratifiedKFold(n_splits=folds, shuffle=True, random_state=23)
+        for tr, val in split.split(x, y):
+            fold_models = [clone(model) for model in self._make_models(x.shape[1])]
+            for model in fold_models:
+                model.fit(x[tr], y[tr])
+            fold_p = [model.predict_proba(x[val])[:, 1] for model in fold_models]
+            cv_p[val] = np.mean(fold_p, axis=0)
+
+        best_cut = 0.5
+        best = (-1.0, -1.0)
+        for cut in self._threshold_candidates(cv_p):
+            pred = (cv_p >= cut).astype(int)
+            score = (
+                accuracy_score(y, pred),
+                f1_score(y, pred, zero_division=0),
+            )
+            if score > best:
+                best = score
+                best_cut = float(cut)
+        return best_cut

@@ -20,6 +20,59 @@ from __future__ import annotations
 import torch
 
 
+def _pick_layers(n: int) -> list[int]:
+    layers = [
+        n // 3,
+        n // 2,
+        (2 * n) // 3,
+        n - 4,
+        n - 2,
+        n - 1,
+    ]
+    return sorted(set(layers))
+
+
+def _tail_mean(tok: torch.Tensor, size: int) -> torch.Tensor:
+    return tok[:, -size:, :].mean(dim=1)
+
+
+def _geo_stats(
+    hidden: torch.Tensor,
+    attn: torch.Tensor,
+) -> torch.Tensor:
+    dev = hidden.device
+    mask = attn.to(device=dev, dtype=torch.bool)
+
+    tok = hidden.float()[:, mask, :]
+    layers = _pick_layers(tok.shape[0])
+    picked = tok[layers]
+
+    last = picked[:, -1, :]
+    tail = picked[:, -32:, :]
+    mean = tail.mean(dim=1)
+    norms = tail.norm(dim=-1)
+
+    stats: list[torch.Tensor] = [
+        torch.tensor(float(tok.shape[1]), device=dev),
+        torch.tensor(
+            float(tok.shape[1]) / float(hidden.shape[1]),
+            device=dev,
+        ),
+    ]
+    stats.extend(last.norm(dim=-1).unbind())
+    stats.extend(mean.norm(dim=-1).unbind())
+    stats.extend(norms.mean(dim=1).unbind())
+    stats.extend(norms.std(dim=1, unbiased=False).unbind())
+
+    for prev, cur in zip(last[:-1], last[1:]):
+        stats.append(torch.nn.functional.cosine_similarity(prev, cur, dim=0))
+
+    for prev, cur in zip(layers[-4:-1], layers[-3:]):
+        stats.append((tok[cur, -1, :] - tok[prev, -1, :]).norm())
+
+    return torch.stack(stats).float()
+
+
 def aggregate(
     hidden_states: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -41,21 +94,27 @@ def aggregate(
         Replace or extend the skeleton below with alternative layer selection,
         token pooling (mean, max, weighted), or multi-layer fusion strategies.
     """
-    # ------------------------------------------------------------------
-    # STUDENT: Replace or extend the aggregation below.
-    # ------------------------------------------------------------------
+    dev = hidden_states.device
+    mask = attention_mask.to(device=dev, dtype=torch.bool)
 
-    # Default: last real token of the final transformer layer.
-    layer = hidden_states[-1]          # (seq_len, hidden_dim)
+    tok = hidden_states.float()[:, mask, :]
 
-    # Find the index of the last real (non-padding) token.
-    real_positions = attention_mask.nonzero(as_tuple=False)  # (n_real, 1)
-    last_pos = int(real_positions[-1].item())                 # scalar index
+    layers = _pick_layers(tok.shape[0])
+    picked = tok[layers]
 
-    feature = layer[last_pos]          # (hidden_dim,)
+    last = picked[:, -1, :]
+    avg8 = _tail_mean(picked, 8)
+    avg32 = _tail_mean(picked, 32)
+    late = picked[-3:].mean(dim=1)
 
-    return feature
-    # ------------------------------------------------------------------
+    feats = [
+        last.flatten(),
+        avg8.flatten(),
+        avg32.flatten(),
+        late.flatten(),
+        (last[-3:] - avg32[-3:]).flatten(),
+    ]
+    return torch.cat(feats + [_geo_stats(hidden_states, attention_mask)])
 
 
 def extract_geometric_features(
@@ -81,12 +140,20 @@ def extract_geometric_features(
         norms, inter-layer cosine similarity (representation drift), or
         sequence length.
     """
-    # ------------------------------------------------------------------
-    # STUDENT: Replace or extend the geometric feature extraction below.
-    # ------------------------------------------------------------------
+    dev = hidden_states.device
+    mask = attention_mask.to(device=dev, dtype=torch.bool)
 
-    # Placeholder: returns an empty tensor (no geometric features).
-    return torch.zeros(0)
+    tok = hidden_states.float()[:, mask, :]
+    last = tok[:, -1, :]
+    mean = tok.mean(dim=1)
+
+    stats: list[torch.Tensor] = []
+    stats.extend(last.norm(dim=-1).unbind())
+    stats.extend(mean.norm(dim=-1).unbind())
+    for prev, cur in zip(last[:-1], last[1:]):
+        stats.append(torch.nn.functional.cosine_similarity(prev, cur, dim=0))
+
+    return torch.stack(stats).float()
 
 
 def aggregation_and_feature_extraction(
@@ -113,10 +180,10 @@ def aggregation_and_feature_extraction(
         ``feature_dim = hidden_dim`` (or larger for multi-layer or geometric
         concatenations).
     """
-    agg_features = aggregate(hidden_states, attention_mask)  # (feature_dim,)
+    base = aggregate(hidden_states, attention_mask)  # (feature_dim,)
 
     if use_geometric:
-        geo_features = extract_geometric_features(hidden_states, attention_mask)
-        return torch.cat([agg_features, geo_features], dim=0)
+        geo = extract_geometric_features(hidden_states, attention_mask)
+        return torch.cat([base, geo], dim=0)
 
-    return agg_features
+    return base
